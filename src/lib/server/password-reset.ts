@@ -4,11 +4,12 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from './firebase-admin';
 
 /**
- * Mot de passe oublié (sans SMS) :
+ * Première connexion d'un agent et mot de passe oublié (sans SMS) :
  * 1. l'agent donne son IDC et son matricule ;
  * 2. un code à 6 chiffres est créé ; l'administrateur le voit dans le tableau de bord
  *    et le transmet à l'agent sur son contact enregistré (appel, WhatsApp) ;
- * 3. l'agent saisit le code et choisit un nouveau mot de passe.
+ * 3. l'agent saisit le code et choisit son mot de passe.
+ * Un administrateur peut aussi créer le code depuis la fiche de l'agent (/api/auth/reset-password).
  *
  * `_password_resets/{agentId}` : empreinte du code (serveur uniquement).
  * `password_reset_requests/{agentId}` : demande lisible par les administrateurs (avec le code à transmettre).
@@ -81,6 +82,13 @@ export async function createResetRequest(info: AgentResetInfo): Promise<string> 
   });
   await batch.commit();
   return code;
+}
+
+/** true si un code encore utilisable attend cet agent. */
+export async function hasPendingResetCode(agentId: string): Promise<boolean> {
+  const snap = await adminDb().collection('_password_resets').doc(agentId).get();
+  if (!snap.exists) return false;
+  return Date.now() <= Number(snap.get('expiresAt') ?? 0) && Number(snap.get('attempts') ?? 0) < RESET_MAX_ATTEMPTS;
 }
 
 export type CodeCheck = 'ok' | 'invalid' | 'expired' | 'none' | 'locked';

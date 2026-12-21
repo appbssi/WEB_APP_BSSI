@@ -81,6 +81,7 @@ function LoginContent() {
   });
 
   // Étapes : IDC, puis mot de passe, ou création du mot de passe à la 1re connexion
+  // (« create_password » : administrateurs et secrétariat ; « forgot » puis « reset » : agents)
   const [step, setStep] = useState<LoginStep>('idc');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -93,7 +94,8 @@ function LoginContent() {
   const [isStaffReset, setIsStaffReset] = useState(false);
   const minLength = isStaff ? 12 : 8;
 
-  // Mot de passe oublié (agents) : matricule, puis code transmis par un administrateur
+  // Première connexion ou mot de passe oublié (agents) : matricule, puis code transmis par un administrateur
+  const [isFirstLogin, setIsFirstLogin] = useState(false);
   const [matricule, setMatricule] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [resetContact, setResetContact] = useState<string | null>(null);
@@ -117,6 +119,7 @@ function LoginContent() {
   const backToIdc = () => {
     goTo('idc');
     setIsStaff(false);
+    setIsFirstLogin(false);
     setMatricule('');
     setResetContact(null);
   };
@@ -170,7 +173,7 @@ function LoginContent() {
       };
 
       if (res.ok && payload.token) {
-        toast({ title: 'Mot de passe modifié', description: 'Votre nouveau mot de passe est enregistré.' });
+        toast({ title: isFirstLogin ? 'Mot de passe créé' : 'Mot de passe modifié', description: 'Votre nouveau mot de passe est enregistré.' });
         await finishLogin(payload.token);
       } else if (res.ok && payload.sent) {
         setResetContact(payload.contact ?? null);
@@ -229,12 +232,17 @@ function LoginContent() {
       const payload = (await res.json().catch(() => ({}))) as {
         token?: string;
         error?: string;
-        step?: 'password' | 'create_password';
+        step?: 'password' | 'create_password' | 'activate';
+        codePending?: boolean;
         staff?: boolean;
       };
 
       if (res.ok && payload.token) {
         await finishLogin(payload.token);
+      } else if (payload.step === 'activate') {
+        // Agent sans mot de passe : code d'un administrateur, à demander ou déjà créé
+        setIsFirstLogin(true);
+        goTo(payload.codePending ? 'reset' : 'forgot');
       } else if (payload.step) {
         // Le serveur demande l'étape suivante (ou signale une erreur sur cette étape)
         setIsStaff(!!payload.staff);
@@ -319,8 +327,9 @@ function LoginContent() {
                         "Mot de passe oublié : demandez un nouveau code d'activation au responsable du portail, puis choisissez un nouveau mot de passe."}
                       {step === 'create_password' && !isStaffReset &&
                         'Première connexion : créez votre mot de passe. Il vous sera demandé avec votre IDC à chaque connexion.'}
-                      {step === 'forgot' && 'Mot de passe oublié : confirmez votre identité avec votre matricule.'}
-                      {step === 'reset' && 'Saisissez le code reçu, puis choisissez un nouveau mot de passe.'}
+                      {step === 'forgot' &&
+                        `${isFirstLogin ? 'Première connexion' : 'Mot de passe oublié'} : confirmez votre identité avec votre matricule.`}
+                      {step === 'reset' && 'Saisissez le code reçu, puis choisissez votre mot de passe.'}
                     </CardDescription>
                 </CardHeader>
                 <CardContent>
@@ -382,7 +391,8 @@ function LoginContent() {
                         />
                         <p className="text-xs text-slate-300">
                           Si l&apos;IDC et le matricule correspondent, un code vous sera transmis sur le contact
-                          enregistré sur votre fiche.
+                          enregistré sur votre fiche. Sans matricule ou contact enregistré, demandez le code à un
+                          administrateur.
                         </p>
                       </div>
                     )}
@@ -390,7 +400,7 @@ function LoginContent() {
                     {step === 'reset' && (
                       <div className="space-y-2">
                         <div className="rounded-lg border border-primary/30 bg-primary/10 p-2.5 text-xs text-foreground">
-                          Demande enregistrée. Un administrateur va vous transmettre un code à 6 chiffres
+                          Un administrateur vous transmet un code à 6 chiffres
                           {resetContact ? <> au <span className="font-semibold">{resetContact}</span></> : null}.
                           Le code est valable 2 heures.
                         </div>
@@ -511,13 +521,22 @@ function LoginContent() {
                             : step === 'forgot'
                               ? 'Recevoir un code'
                               : step === 'reset'
-                                ? 'Changer mon mot de passe'
+                                ? isFirstLogin ? 'Créer mon mot de passe' : 'Changer mon mot de passe'
                                 : 'Se connecter'}
                     </Button>
+                    {step === 'reset' && (
+                      <button
+                        type="button"
+                        onClick={() => goTo('forgot')}
+                        className="w-full text-center text-xs font-semibold text-primary hover:underline"
+                      >
+                        Demander un nouveau code
+                      </button>
+                    )}
                     {(step === 'forgot' || step === 'reset' || isStaffReset) && (
                       <button
                         type="button"
-                        onClick={() => goTo('password')}
+                        onClick={() => (isFirstLogin ? backToIdc() : goTo('password'))}
                         className="w-full text-center text-xs font-semibold text-muted-foreground hover:text-foreground hover:underline"
                       >
                         Retour à la connexion

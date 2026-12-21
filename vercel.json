@@ -3,7 +3,8 @@
   "git": {
     "deploymentEnabled": {
       "feat/journal-connexions": false,
-      "feat/mot-de-passe-admins": false
+      "feat/mot-de-passe-admins": false,
+      "feat/premiere-connexion-agents": false
     }
   }
 }

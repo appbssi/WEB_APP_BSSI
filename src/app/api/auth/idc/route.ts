@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { adminAuth, isAdminConfigured } from '@/lib/server/firebase-admin';
 import {
   clearFailures,
-  createAgentPassword,
   getAgentPasswordHash,
   isRateLimited,
   recordFailure,
@@ -11,6 +10,7 @@ import {
   type IdcIdentity,
 } from '@/lib/server/idc-auth';
 import { hashPassword, passwordProblem, PASSWORD_MAX_LENGTH, verifyPassword } from '@/lib/server/agent-password';
+import { hasPendingResetCode } from '@/lib/server/password-reset';
 import { trackLogin } from '@/lib/server/login-events';
 import {
   checkActivationCode,
@@ -27,9 +27,9 @@ const bodySchema = z.object({
   idc: z.string().min(1).max(64),
   /** Mot de passe, si le compte en a déjà un */
   password: z.string().max(PASSWORD_MAX_LENGTH).optional(),
-  /** Nouveau mot de passe choisi à la première connexion */
+  /** Administrateurs et secrétariat : nouveau mot de passe */
   newPassword: z.string().max(PASSWORD_MAX_LENGTH).optional(),
-  /** Administrateurs et secrétariat : code d'activation, exigé avec newPassword */
+  /** Code d'activation, exigé avec newPassword */
   activationCode: z.string().max(128).optional(),
 });
 
@@ -127,11 +127,13 @@ async function staffLogin(
 /**
  * Connexion.
  * - Administrateurs et secrétariat : IDC puis mot de passe, créé avec un code d'activation.
- * - Agents : IDC puis mot de passe. À la première connexion, l'agent crée son mot de passe.
+ * - Agents : IDC puis mot de passe. Le premier mot de passe se crée avec un code transmis par un
+ *   administrateur (route /api/auth/forgot-password) : l'IDC ou le matricule seul ne suffit pas.
  *
  * Réponses sans jeton : { step: 'password' } (saisir le mot de passe)
- * ou { step: 'create_password' } (première connexion : en choisir un).
- * « staff: true » s'y ajoute pour les administrateurs et le secrétariat.
+ * { step: 'activate', codePending } (agent sans mot de passe ; codePending : un code l'attend déjà)
+ * ou { step: 'create_password' } (administrateurs et secrétariat sans mot de passe).
+ * « staff: true » s'ajoute pour les administrateurs et le secrétariat.
  */
 export async function POST(req: NextRequest) {
   if (!isAdminConfigured()) {
@@ -150,7 +152,7 @@ export async function POST(req: NextRequest) {
   }
 
   const ip = clientIp(req);
-  const { password, newPassword } = parsed.data;
+  const { password } = parsed.data;
   const typedIdc = parsed.data.idc;
 
   try {
@@ -179,24 +181,12 @@ export async function POST(req: NextRequest) {
 
     const storedHash = await getAgentPasswordHash(identity.agentId);
 
-    // Première connexion : l'agent crée son mot de passe
+    // Première connexion : aucun mot de passe ne se crée ici, il faut le code d'un administrateur
     if (!storedHash) {
-      if (!newPassword) return NextResponse.json({ step: 'create_password' });
-      const problem = passwordProblem(newPassword);
-      if (problem) return NextResponse.json({ step: 'create_password', error: problem }, { status: 400 });
-
-      const created = await createAgentPassword(identity.agentId, await hashPassword(newPassword));
-      if (!created) {
-        // Un mot de passe vient d'être créé entre-temps : il faut le saisir
-        return NextResponse.json(
-          { step: 'password', error: 'Un mot de passe existe déjà pour cet IDC. Saisissez-le.' },
-          { status: 409 }
-        );
-      }
-      await clearFailures(ip);
-      const response = await issueToken(identity);
-      trackLogin(req, { outcome: 'success', method: 'create_password', idc: identity.idc, identity });
-      return response;
+      return NextResponse.json({
+        step: 'activate',
+        codePending: await hasPendingResetCode(identity.agentId),
+      });
     }
 
     // Connexions suivantes : IDC + mot de passe

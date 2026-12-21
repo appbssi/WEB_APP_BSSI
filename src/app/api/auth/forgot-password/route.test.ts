@@ -30,6 +30,7 @@ vi.mock('@/lib/server/idc-auth', () => ({
     if (idc === 'ADM001') return { role: 'admin', idc, agentId: null, restricted: false };
     return null;
   },
+  getAgentPasswordHash: async () => savedHash,
   isRateLimited: async () => false,
   recordFailure: async () => {},
   clearFailures: async () => {},
@@ -113,6 +114,15 @@ describe('mot de passe oublié', () => {
     // Le code ne sert qu'une fois
     const replay = await call({ idc: 'AGENT1', code: '123456', newPassword: 'Autre1234' });
     expect(replay.status).toBe(401);
+  });
+
+  it('le journal distingue la première connexion du mot de passe oublié', async () => {
+    loginEvents.length = 0;
+    for (const newPassword of ['Premier123', 'Second1234']) {
+      await call({ idc: 'AGENT1', matricule: 'MAT 123' });
+      await call({ idc: 'AGENT1', code: '123456', newPassword });
+    }
+    expect(loginEvents.map((e) => `${e.outcome}:${e.method}`)).toEqual(['success:create_password', 'success:reset']);
   });
 
   it('refuse un nouveau mot de passe trop faible', async () => {

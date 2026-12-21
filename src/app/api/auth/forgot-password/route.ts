@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { adminAuth, isAdminConfigured } from '@/lib/server/firebase-admin';
-import { clearFailures, isRateLimited, recordFailure, resolveIdc } from '@/lib/server/idc-auth';
+import { clearFailures, getAgentPasswordHash, isRateLimited, recordFailure, resolveIdc } from '@/lib/server/idc-auth';
 import { hashPassword, passwordProblem, PASSWORD_MAX_LENGTH } from '@/lib/server/agent-password';
 import {
   checkResetCode,
@@ -38,9 +38,9 @@ const TOO_MANY = () =>
   NextResponse.json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, { status: 429 });
 
 /**
- * Mot de passe oublié d'un agent.
+ * Première connexion ou mot de passe oublié d'un agent.
  * - { idc, matricule } : si les deux correspondent, crée un code transmis par un administrateur.
- * - { idc, code, newPassword } : vérifie le code et enregistre le nouveau mot de passe, puis connecte l'agent.
+ * - { idc, code, newPassword } : vérifie le code et enregistre le mot de passe, puis connecte l'agent.
  */
 export async function POST(req: NextRequest) {
   if (!isAdminConfigured()) {
@@ -68,10 +68,11 @@ export async function POST(req: NextRequest) {
       const problem = passwordProblem(newPassword ?? '');
       if (problem) return NextResponse.json({ error: problem }, { status: 400 });
 
+      const method = (await getAgentPasswordHash(agentId)) ? 'reset' : 'create_password';
       const check = await checkResetCode(agentId, code);
       if (check !== 'ok') {
         await recordFailure(ip);
-        trackLogin(req, { outcome: 'failure', method: 'reset', idc, identity, reason: `code_${check}` });
+        trackLogin(req, { outcome: 'failure', method, idc, identity, reason: `code_${check}` });
         const error =
           check === 'expired'
             ? 'Ce code a expiré. Refaites une demande.'
@@ -94,7 +95,7 @@ export async function POST(req: NextRequest) {
         agentId: identity.agentId,
         restricted: identity.restricted,
       });
-      trackLogin(req, { outcome: 'success', method: 'reset', idc: identity.idc, identity });
+      trackLogin(req, { outcome: 'success', method, idc: identity.idc, identity });
       return NextResponse.json({ token });
     }
 

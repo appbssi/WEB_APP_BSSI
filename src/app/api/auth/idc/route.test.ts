@@ -54,14 +54,16 @@ vi.mock('@/lib/server/idc-auth', () => ({
   recordFailure: async (key: string) => void failures.set(key, (failures.get(key) ?? 0) + 1),
   clearFailures: async (key: string) => void failures.delete(key),
   getAgentPasswordHash: async (id: string) => credentials.get(id) ?? null,
-  createAgentPassword: async (id: string, hash: string) => {
-    if (credentials.has(id)) return false;
-    credentials.set(id, hash);
-    return true;
-  },
 }));
 
+let codePending = false;
+vi.mock('@/lib/server/password-reset', () => ({ hasPendingResetCode: async () => codePending }));
+
+const { hashPassword } = await import('@/lib/server/agent-password');
 const { POST } = await import('./route');
+
+const setAgentPassword = async (password: string) =>
+  void credentials.set('agent-1', await hashPassword(password));
 
 async function login(body: Record<string, unknown>) {
   const req = new Request('http://localhost/api/auth/idc', {
@@ -84,24 +86,22 @@ describe('connexion IDC + mot de passe', () => {
     expect((await login({ idc: 'INCONNU' })).status).toBe(401);
   });
 
-  it("à la première connexion, l'agent doit créer un mot de passe", async () => {
-    const r = await login({ idc: 'MAT-001' });
-    expect(r.body).toEqual({ step: 'create_password' });
-    expect(r.body.token).toBeUndefined();
+  it("sans mot de passe, l'agent doit passer par le code d'un administrateur", async () => {
+    codePending = false;
+    expect((await login({ idc: 'MAT-001' })).body).toEqual({ step: 'activate', codePending: false });
+    codePending = true;
+    expect((await login({ idc: 'MAT-001' })).body).toEqual({ step: 'activate', codePending: true });
+    codePending = false;
   });
 
-  it('un mot de passe trop faible est refusé à la création', async () => {
-    const r = await login({ idc: 'MAT-001', newPassword: 'court' });
-    expect(r.status).toBe(400);
-    expect(r.body.step).toBe('create_password');
+  it("connaître le matricule d'un collègue ne permet pas de créer son mot de passe", async () => {
+    const r = await login({ idc: 'MAT-001', newPassword: 'Pirate999', password: 'Pirate999' });
+    expect(r.body).toEqual({ step: 'activate', codePending: false });
     expect(credentials.size).toBe(0);
   });
 
-  it('création puis connexions suivantes avec IDC + mot de passe', async () => {
-    const created = await login({ idc: 'MAT-001', newPassword: 'Secret123' });
-    expect(created.body.token).toBeTruthy();
-
-    // Ensuite, l'IDC seul ne suffit plus
+  it('connexion avec IDC + mot de passe', async () => {
+    await setAgentPassword('Secret123');
     expect((await login({ idc: 'MAT-001' })).body).toEqual({ step: 'password' });
 
     const wrong = await login({ idc: 'MAT-001', password: 'Mauvais99' });
@@ -112,16 +112,15 @@ describe('connexion IDC + mot de passe', () => {
     expect(ok.body.token).toBeTruthy();
   });
 
-  it('on ne peut pas recréer un mot de passe déjà existant', async () => {
-    await login({ idc: 'MAT-001', newPassword: 'Secret123' });
+  it("ne remplace pas un mot de passe existant", async () => {
+    await setAgentPassword('Secret123');
     const again = await login({ idc: 'MAT-001', newPassword: 'Pirate999' });
-    expect(again.body.token).toBeUndefined();
-    expect(again.body.step).toBe('password');
+    expect(again.body).toEqual({ step: 'password' });
     expect((await login({ idc: 'MAT-001', password: 'Pirate999' })).status).toBe(401);
   });
 
   it('bloque le compte après 10 mauvais mots de passe', async () => {
-    await login({ idc: 'MAT-001', newPassword: 'Secret123' });
+    await setAgentPassword('Secret123');
     for (let i = 0; i < 10; i++) await login({ idc: 'MAT-001', password: `Faux${i}xxxx` });
     expect((await login({ idc: 'MAT-001', password: 'Secret123' })).status).toBe(429);
   });
@@ -139,12 +138,11 @@ describe('journal des connexions', () => {
     expect(loginEvents).toEqual([{ outcome: 'failure', method: 'idc', reason: 'idc_inconnu' }]);
   });
 
-  it("enregistre la création du mot de passe, l'échec puis la réussite d'un agent", async () => {
-    await login({ idc: 'MAT-001', newPassword: 'Secret123' });
+  it("enregistre l'échec puis la réussite d'un agent", async () => {
+    await setAgentPassword('Secret123');
     await login({ idc: 'MAT-001', password: 'Mauvais99' });
     await login({ idc: 'MAT-001', password: 'Secret123' });
     expect(loginEvents.map((e) => `${e.outcome}:${e.method}`)).toEqual([
-      'success:create_password',
       'failure:password',
       'success:password',
     ]);

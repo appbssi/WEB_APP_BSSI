@@ -80,14 +80,20 @@ function LoginContent() {
     defaultValues: { email: '' },
   });
 
-  // Étapes : IDC, puis (agents) mot de passe, ou création du mot de passe à la 1re connexion
+  // Étapes : IDC, puis mot de passe, ou création du mot de passe à la 1re connexion
   const [step, setStep] = useState<LoginStep>('idc');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [stepError, setStepError] = useState<string | null>(null);
 
-  // Mot de passe oublié : matricule, puis code transmis par un administrateur
+  // Administrateurs et secrétariat : code d'activation exigé pour créer le mot de passe
+  const [isStaff, setIsStaff] = useState(false);
+  const [activationCode, setActivationCode] = useState('');
+  const [isStaffReset, setIsStaffReset] = useState(false);
+  const minLength = isStaff ? 12 : 8;
+
+  // Mot de passe oublié (agents) : matricule, puis code transmis par un administrateur
   const [matricule, setMatricule] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [resetContact, setResetContact] = useState<string | null>(null);
@@ -103,11 +109,14 @@ function LoginContent() {
     setPassword('');
     setConfirmPassword('');
     setResetCode('');
+    setActivationCode('');
+    setIsStaffReset(false);
     clearStepError();
   };
 
   const backToIdc = () => {
     goTo('idc');
+    setIsStaff(false);
     setMatricule('');
     setResetContact(null);
   };
@@ -186,6 +195,11 @@ function LoginContent() {
     setStepError(null);
     if (step === 'forgot' || step === 'reset') return submitForgot(data.email);
     if (step === 'create_password') {
+      if (isStaff && !activationCode.trim()) {
+        setHasError(true);
+        setStepError("Veuillez saisir le code d'activation.");
+        return;
+      }
       if (password !== confirmPassword) {
         setHasError(true);
         setStepError('Les deux mots de passe ne sont pas identiques.');
@@ -201,7 +215,7 @@ function LoginContent() {
     setIsLoading(true);
     setHasError(false);
     try {
-      // L'IDC (et le mot de passe des agents) est vérifié par le serveur, qui renvoie un jeton signé.
+      // L'IDC et le mot de passe sont vérifiés par le serveur, qui renvoie un jeton signé.
       const res = await fetch('/api/auth/idc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -209,18 +223,21 @@ function LoginContent() {
           idc: data.email,
           ...(step === 'password' ? { password } : {}),
           ...(step === 'create_password' ? { newPassword: password } : {}),
+          ...(step === 'create_password' && isStaff ? { activationCode: activationCode.trim() } : {}),
         }),
       });
       const payload = (await res.json().catch(() => ({}))) as {
         token?: string;
         error?: string;
         step?: 'password' | 'create_password';
+        staff?: boolean;
       };
 
       if (res.ok && payload.token) {
         await finishLogin(payload.token);
       } else if (payload.step) {
         // Le serveur demande l'étape suivante (ou signale une erreur sur cette étape)
+        setIsStaff(!!payload.staff);
         if (payload.step !== step) {
           setStep(payload.step);
           setPassword('');
@@ -298,7 +315,9 @@ function LoginContent() {
                     <CardDescription className="text-slate-300">
                       {step === 'idc' && 'Saisissez votre Identifiant (IDC) pour vous connecter'}
                       {step === 'password' && 'Saisissez votre mot de passe'}
-                      {step === 'create_password' &&
+                      {step === 'create_password' && isStaffReset &&
+                        "Mot de passe oublié : demandez un nouveau code d'activation au responsable du portail, puis choisissez un nouveau mot de passe."}
+                      {step === 'create_password' && !isStaffReset &&
                         'Première connexion : créez votre mot de passe. Il vous sera demandé avec votre IDC à chaque connexion.'}
                       {step === 'forgot' && 'Mot de passe oublié : confirmez votre identité avec votre matricule.'}
                       {step === 'reset' && 'Saisissez le code reçu, puis choisissez un nouveau mot de passe.'}
@@ -393,6 +412,27 @@ function LoginContent() {
                       </div>
                     )}
 
+                    {step === 'create_password' && isStaff && (
+                      <div className="space-y-2">
+                        <Label htmlFor="login-activation-code">Code d&apos;activation</Label>
+                        <Input
+                          id="login-activation-code"
+                          type="text"
+                          autoComplete="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          autoFocus
+                          value={activationCode}
+                          onChange={(e) => {
+                            setActivationCode(e.target.value);
+                            clearStepError();
+                          }}
+                          placeholder="Remis par le responsable du portail"
+                          className="rounded-full neon-orange-input"
+                        />
+                      </div>
+                    )}
+
                     {(step === 'password' || isNewPassword) && (
                       <div className="space-y-2">
                         <Label htmlFor="login-password">
@@ -403,14 +443,14 @@ function LoginContent() {
                             id="login-password"
                             type={showPassword ? 'text' : 'password'}
                             autoComplete={isNewPassword ? 'new-password' : 'current-password'}
-                            autoFocus={step !== 'reset'}
+                            autoFocus={step === 'password' || (step === 'create_password' && !isStaff)}
                             value={password}
                             onChange={(e) => {
                               setPassword(e.target.value);
                               setStepError(null);
                               setHasError(false);
                             }}
-                            placeholder={isNewPassword ? '8 caractères minimum' : 'Votre mot de passe'}
+                            placeholder={isNewPassword ? `${minLength} caractères minimum` : 'Votre mot de passe'}
                             className="rounded-full neon-orange-input pr-10"
                           />
                           <button
@@ -439,14 +479,17 @@ function LoginContent() {
                               className="rounded-full neon-orange-input"
                             />
                             <p className="text-xs text-slate-300">
-                              Au moins 8 caractères, dont une lettre et un chiffre.
+                              Au moins {minLength} caractères, dont une lettre et un chiffre.
                             </p>
                           </>
                         )}
                         {step === 'password' && (
                           <button
                             type="button"
-                            onClick={() => goTo('forgot')}
+                            onClick={() => {
+                              goTo(isStaff ? 'create_password' : 'forgot');
+                              setIsStaffReset(isStaff);
+                            }}
                             className="text-xs font-semibold text-primary hover:underline"
                           >
                             Mot de passe oublié ?
@@ -464,14 +507,14 @@ function LoginContent() {
                         {step === 'idc'
                           ? 'Continuer'
                           : step === 'create_password'
-                            ? 'Créer mon mot de passe'
+                            ? isStaffReset ? 'Changer mon mot de passe' : 'Créer mon mot de passe'
                             : step === 'forgot'
                               ? 'Recevoir un code'
                               : step === 'reset'
                                 ? 'Changer mon mot de passe'
                                 : 'Se connecter'}
                     </Button>
-                    {(step === 'forgot' || step === 'reset') && (
+                    {(step === 'forgot' || step === 'reset' || isStaffReset) && (
                       <button
                         type="button"
                         onClick={() => goTo('password')}

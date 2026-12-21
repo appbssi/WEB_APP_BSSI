@@ -1,12 +1,38 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Base et Firebase Auth simulées : aucun accès au vrai projet pendant les tests
 const credentials = new Map<string, string>();
 const failures = new Map<string, number>();
+const revoked: string[] = [];
+let revokeError: (Error & { code?: string }) | null = null;
+
+// Fausse collection « _staff_credentials » : le vrai module staff-credentials est testé
+const staffDocs = new Map<string, Record<string, unknown>>();
+const staffSnap = (id: string) => ({
+  exists: staffDocs.has(id),
+  get: (field: string) => staffDocs.get(id)?.[field],
+});
+const fakeDb = {
+  collection: (name: string) => ({
+    doc: (id: string) => ({ id: `${name}/${id}`, get: async () => staffSnap(`${name}/${id}`) }),
+  }),
+  runTransaction: async (fn: (tx: unknown) => Promise<unknown>) =>
+    fn({
+      get: async (ref: { id: string }) => staffSnap(ref.id),
+      set: (ref: { id: string }, data: Record<string, unknown>) => void staffDocs.set(ref.id, data),
+    }),
+};
 
 vi.mock('@/lib/server/firebase-admin', () => ({
   isAdminConfigured: () => true,
-  adminAuth: () => ({ createCustomToken: async (uid: string) => `token-for-${uid}` }),
+  adminAuth: () => ({
+    createCustomToken: async (uid: string) => `token-for-${uid}`,
+    revokeRefreshTokens: async (uid: string) => {
+      if (revokeError) throw revokeError;
+      revoked.push(uid);
+    },
+  }),
+  adminDb: () => fakeDb,
 }));
 
 // Journal des connexions simulé : les tentatives sont relevées sans base ni e-mail
@@ -20,6 +46,7 @@ vi.mock('@/lib/server/idc-auth', () => ({
   resolveIdc: async (raw: string) => {
     const idc = raw.trim().toUpperCase();
     if (idc === 'ADM001') return { role: 'admin', idc, agentId: null, restricted: false };
+    if (idc === 'SEC001') return { role: 'secretariat', idc, agentId: null, restricted: false };
     if (idc === 'MAT-001') return { role: 'observer', idc, agentId: 'agent-1', restricted: false };
     return null;
   },
@@ -51,11 +78,6 @@ describe('connexion IDC + mot de passe', () => {
     credentials.clear();
     failures.clear();
     loginEvents.length = 0;
-  });
-
-  it("l'administrateur se connecte toujours avec son seul IDC", async () => {
-    const r = await login({ idc: 'adm001' });
-    expect(r.body.token).toBe('token-for-idc_ADM001');
   });
 
   it('un IDC inconnu est refusé', async () => {
@@ -112,11 +134,6 @@ describe('journal des connexions', () => {
     loginEvents.length = 0;
   });
 
-  it("enregistre la connexion réussie d'un administrateur", async () => {
-    await login({ idc: 'ADM001' });
-    expect(loginEvents).toEqual([{ outcome: 'success', method: 'idc', reason: undefined }]);
-  });
-
   it('enregistre un IDC inconnu comme échec', async () => {
     await login({ idc: 'INCONNU' });
     expect(loginEvents).toEqual([{ outcome: 'failure', method: 'idc', reason: 'idc_inconnu' }]);
@@ -136,5 +153,109 @@ describe('journal des connexions', () => {
   it("n'enregistre rien quand l'agent doit seulement saisir son mot de passe", async () => {
     await login({ idc: 'MAT-001' });
     expect(loginEvents).toEqual([]);
+  });
+});
+
+describe('administrateurs et secrétariat', () => {
+  const CODE = 'code-activation-1';
+  const PASSWORD = 'MotDePasse-2026';
+  const activate = (extra: Record<string, unknown> = {}) =>
+    login({ idc: 'ADM001', newPassword: PASSWORD, activationCode: CODE, ...extra });
+
+  beforeEach(() => {
+    process.env.STAFF_ACTIVATION_CODE = CODE;
+    staffDocs.clear();
+    failures.clear();
+    revoked.length = 0;
+    revokeError = null;
+    loginEvents.length = 0;
+  });
+  afterEach(() => {
+    delete process.env.STAFF_ACTIVATION_CODE;
+  });
+
+  it.each(['ADM001', 'SEC001'])("l'IDC seul n'ouvre plus de session (%s)", async (idc) => {
+    expect((await login({ idc })).body).toEqual({ step: 'create_password', staff: true });
+    await activate({ idc });
+    expect((await login({ idc })).body).toEqual({ step: 'password', staff: true });
+  });
+
+  it("sans le bon code d'activation, personne ne peut créer le mot de passe", async () => {
+    for (const activationCode of [undefined, '', 'mauvais-code-1']) {
+      const r = await activate({ activationCode });
+      expect(r.status).toBe(401);
+      expect(r.body.token).toBeUndefined();
+    }
+    expect(staffDocs.size).toBe(0);
+    expect(loginEvents[0]).toEqual({
+      outcome: 'failure', method: 'create_password', reason: 'code_activation_incorrect',
+    });
+  });
+
+  it.each(['', 'court'])('code absent ou trop court dans la configuration (« %s ») : création refusée', async (code) => {
+    process.env.STAFF_ACTIVATION_CODE = code;
+    const r = await activate({ activationCode: code });
+    expect(r.status).toBe(503);
+    expect(r.body.token).toBeUndefined();
+    expect(staffDocs.size).toBe(0);
+  });
+
+  it('exige 12 caractères', async () => {
+    const r = await activate({ newPassword: 'Secret123' });
+    expect(r.status).toBe(400);
+    expect(staffDocs.size).toBe(0);
+  });
+
+  it('activation, puis connexion par IDC + mot de passe', async () => {
+    expect((await activate()).body.token).toBe('token-for-idc_ADM001');
+    expect((await login({ idc: 'ADM001', password: 'Mauvais-2026' })).status).toBe(401);
+    expect((await login({ idc: 'adm001', password: PASSWORD })).body.token).toBe('token-for-idc_ADM001');
+    expect(loginEvents.map((e) => `${e.outcome}:${e.method}`)).toEqual([
+      'success:create_password',
+      'failure:password',
+      'success:password',
+    ]);
+    // Ni le mot de passe ni l'IDC en clair dans la base
+    expect(JSON.stringify([...staffDocs])).not.toMatch(/MotDePasse|ADM001|code-activation/);
+  });
+
+  it("ferme les sessions ouvertes avant l'activation", async () => {
+    await activate();
+    expect(revoked).toEqual(['idc_ADM001']);
+  });
+
+  it("un compte jamais connecté peut s'activer", async () => {
+    revokeError = Object.assign(new Error('absent'), { code: 'auth/user-not-found' });
+    expect((await activate()).body.token).toBeTruthy();
+  });
+
+  it("n'enregistre rien si les anciennes sessions n'ont pas pu être fermées", async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    revokeError = new Error('panne');
+    expect((await activate()).status).toBe(503);
+    expect(staffDocs.size).toBe(0);
+    log.mockRestore();
+  });
+
+  it('le même code ne remplace pas un mot de passe existant ; un nouveau code le peut', async () => {
+    await activate();
+    const replay = await activate({ newPassword: 'Pirate-2026-xx' });
+    expect(replay.status).toBe(409);
+    expect((await login({ idc: 'ADM001', password: PASSWORD })).body.token).toBeTruthy();
+
+    process.env.STAFF_ACTIVATION_CODE = 'code-activation-2';
+    const reset = await activate({ newPassword: 'Nouveau-2026-xx', activationCode: 'code-activation-2' });
+    expect(reset.body.token).toBeTruthy();
+    expect((await login({ idc: 'ADM001', password: PASSWORD })).status).toBe(401);
+    expect((await login({ idc: 'ADM001', password: 'Nouveau-2026-xx' })).body.token).toBeTruthy();
+  });
+
+  it('bloque le compte après 10 échecs, même depuis une autre adresse', async () => {
+    await activate();
+    for (let i = 0; i < 10; i++) {
+      await login({ idc: 'ADM001', password: `Faux-${i}` });
+      failures.delete('unknown'); // nouvelle adresse IP à chaque essai
+    }
+    expect((await login({ idc: 'ADM001', password: PASSWORD })).status).toBe(429);
   });
 });

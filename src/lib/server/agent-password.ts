@@ -2,7 +2,7 @@ import 'server-only';
 import { randomBytes, scrypt as scryptCb, timingSafeEqual, type ScryptOptions } from 'crypto';
 
 /**
- * Mots de passe des agents.
+ * Mots de passe (agents, administrateurs et secrétariat).
  *
  * Seule une empreinte scrypt (sel aléatoire, coût élevé) est conservée, jamais le mot de passe.
  * Format stocké : scrypt$N$r$p$<sel base64>$<empreinte base64>
@@ -22,9 +22,9 @@ function scrypt(password: string, salt: Buffer, keylen: number, options: ScryptO
 }
 
 /** Règles d'un mot de passe : renvoie le message d'erreur, ou null s'il est acceptable. */
-export function passwordProblem(password: string): string | null {
-  if (password.length < PASSWORD_MIN_LENGTH) {
-    return `Le mot de passe doit contenir au moins ${PASSWORD_MIN_LENGTH} caractères.`;
+export function passwordProblem(password: string, minLength = PASSWORD_MIN_LENGTH): string | null {
+  if (password.length < minLength) {
+    return `Le mot de passe doit contenir au moins ${minLength} caractères.`;
   }
   if (password.length > PASSWORD_MAX_LENGTH) {
     return `Le mot de passe ne doit pas dépasser ${PASSWORD_MAX_LENGTH} caractères.`;

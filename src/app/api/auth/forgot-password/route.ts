@@ -11,6 +11,7 @@ import {
   maskContact,
   normalizeMatricule,
 } from '@/lib/server/password-reset';
+import { trackLogin } from '@/lib/server/login-events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -70,6 +71,7 @@ export async function POST(req: NextRequest) {
       const check = await checkResetCode(agentId, code);
       if (check !== 'ok') {
         await recordFailure(ip);
+        trackLogin(req, { outcome: 'failure', method: 'reset', idc, identity, reason: `code_${check}` });
         const error =
           check === 'expired'
             ? 'Ce code a expiré. Refaites une demande.'
@@ -92,6 +94,7 @@ export async function POST(req: NextRequest) {
         agentId: identity.agentId,
         restricted: identity.restricted,
       });
+      trackLogin(req, { outcome: 'success', method: 'reset', idc: identity.idc, identity });
       return NextResponse.json({ token });
     }
 

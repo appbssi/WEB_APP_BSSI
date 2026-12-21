@@ -9,6 +9,13 @@ vi.mock('@/lib/server/firebase-admin', () => ({
   adminAuth: () => ({ createCustomToken: async (uid: string) => `token-for-${uid}` }),
 }));
 
+// Journal des connexions simulé : les tentatives sont relevées sans base ni e-mail
+const loginEvents: Array<{ outcome: string; method: string; reason?: string }> = [];
+vi.mock('@/lib/server/login-events', () => ({
+  trackLogin: (_req: unknown, e: { outcome: string; method: string; reason?: string }) =>
+    void loginEvents.push({ outcome: e.outcome, method: e.method, reason: e.reason }),
+}));
+
 vi.mock('@/lib/server/idc-auth', () => ({
   resolveIdc: async (raw: string) => {
     const idc = raw.trim().toUpperCase();
@@ -43,6 +50,7 @@ describe('connexion IDC + mot de passe', () => {
   beforeEach(() => {
     credentials.clear();
     failures.clear();
+    loginEvents.length = 0;
   });
 
   it("l'administrateur se connecte toujours avec son seul IDC", async () => {
@@ -94,5 +102,39 @@ describe('connexion IDC + mot de passe', () => {
     await login({ idc: 'MAT-001', newPassword: 'Secret123' });
     for (let i = 0; i < 10; i++) await login({ idc: 'MAT-001', password: `Faux${i}xxxx` });
     expect((await login({ idc: 'MAT-001', password: 'Secret123' })).status).toBe(429);
+  });
+});
+
+describe('journal des connexions', () => {
+  beforeEach(() => {
+    credentials.clear();
+    failures.clear();
+    loginEvents.length = 0;
+  });
+
+  it("enregistre la connexion réussie d'un administrateur", async () => {
+    await login({ idc: 'ADM001' });
+    expect(loginEvents).toEqual([{ outcome: 'success', method: 'idc', reason: undefined }]);
+  });
+
+  it('enregistre un IDC inconnu comme échec', async () => {
+    await login({ idc: 'INCONNU' });
+    expect(loginEvents).toEqual([{ outcome: 'failure', method: 'idc', reason: 'idc_inconnu' }]);
+  });
+
+  it("enregistre la création du mot de passe, l'échec puis la réussite d'un agent", async () => {
+    await login({ idc: 'MAT-001', newPassword: 'Secret123' });
+    await login({ idc: 'MAT-001', password: 'Mauvais99' });
+    await login({ idc: 'MAT-001', password: 'Secret123' });
+    expect(loginEvents.map((e) => `${e.outcome}:${e.method}`)).toEqual([
+      'success:create_password',
+      'failure:password',
+      'success:password',
+    ]);
+  });
+
+  it("n'enregistre rien quand l'agent doit seulement saisir son mot de passe", async () => {
+    await login({ idc: 'MAT-001' });
+    expect(loginEvents).toEqual([]);
   });
 });

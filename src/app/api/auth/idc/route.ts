@@ -11,6 +11,7 @@ import {
   type IdcIdentity,
 } from '@/lib/server/idc-auth';
 import { hashPassword, passwordProblem, PASSWORD_MAX_LENGTH, verifyPassword } from '@/lib/server/agent-password';
+import { trackLogin } from '@/lib/server/login-events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -72,25 +73,35 @@ export async function POST(req: NextRequest) {
 
   const ip = clientIp(req);
   const { password, newPassword } = parsed.data;
+  const typedIdc = parsed.data.idc;
 
   try {
-    if (await isRateLimited(ip)) return TOO_MANY();
+    if (await isRateLimited(ip)) {
+      trackLogin(req, { outcome: 'failure', method: 'idc', idc: typedIdc, identity: null, reason: 'trop_de_tentatives' });
+      return TOO_MANY();
+    }
 
     const identity = await resolveIdc(parsed.data.idc);
     if (!identity) {
       await recordFailure(ip);
+      trackLogin(req, { outcome: 'failure', method: 'idc', idc: typedIdc, identity: null, reason: 'idc_inconnu' });
       return NextResponse.json({ error: 'Identifiant (IDC) incorrect.' }, { status: 401 });
     }
 
     // Administrateurs et secrétariat : pas de mot de passe
     if (identity.role !== 'observer' || !identity.agentId) {
       await clearFailures(ip);
-      return issueToken(identity);
+      const response = await issueToken(identity);
+      trackLogin(req, { outcome: 'success', method: 'idc', idc: identity.idc, identity });
+      return response;
     }
 
     // Agents : limitation propre à chaque compte, en plus de celle par adresse IP
     const agentKey = `agent:${identity.agentId}`;
-    if (await isRateLimited(agentKey)) return TOO_MANY();
+    if (await isRateLimited(agentKey)) {
+      trackLogin(req, { outcome: 'failure', method: 'password', idc: identity.idc, identity, reason: 'trop_de_tentatives' });
+      return TOO_MANY();
+    }
 
     const storedHash = await getAgentPasswordHash(identity.agentId);
 
@@ -109,7 +120,9 @@ export async function POST(req: NextRequest) {
         );
       }
       await clearFailures(ip);
-      return issueToken(identity);
+      const response = await issueToken(identity);
+      trackLogin(req, { outcome: 'success', method: 'create_password', idc: identity.idc, identity });
+      return response;
     }
 
     // Connexions suivantes : IDC + mot de passe
@@ -117,11 +130,14 @@ export async function POST(req: NextRequest) {
 
     if (!(await verifyPassword(password, storedHash))) {
       await Promise.all([recordFailure(ip), recordFailure(agentKey)]);
+      trackLogin(req, { outcome: 'failure', method: 'password', idc: identity.idc, identity, reason: 'mot_de_passe_incorrect' });
       return NextResponse.json({ step: 'password', error: 'Mot de passe incorrect.' }, { status: 401 });
     }
 
     await Promise.all([clearFailures(ip), clearFailures(agentKey)]);
-    return issueToken(identity);
+    const response = await issueToken(identity);
+    trackLogin(req, { outcome: 'success', method: 'password', idc: identity.idc, identity });
+    return response;
   } catch (err) {
     console.error('[auth/idc] Erreur de connexion', err);
     return NextResponse.json({ error: 'Service de connexion indisponible.' }, { status: 503 });

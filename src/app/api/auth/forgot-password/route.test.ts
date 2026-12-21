@@ -16,6 +16,13 @@ vi.mock('@/lib/server/firebase-admin', () => ({
   adminAuth: () => ({ createCustomToken: async (uid: string) => `token-for-${uid}` }),
 }));
 
+// Journal des connexions simulé : les tentatives sont relevées sans base ni e-mail
+const loginEvents: Array<{ outcome: string; method: string; reason?: string }> = [];
+vi.mock('@/lib/server/login-events', () => ({
+  trackLogin: (_req: unknown, e: { outcome: string; method: string; reason?: string }) =>
+    void loginEvents.push({ outcome: e.outcome, method: e.method, reason: e.reason }),
+}));
+
 vi.mock('@/lib/server/idc-auth', () => ({
   resolveIdc: async (raw: string) => {
     const idc = raw.trim().toUpperCase();

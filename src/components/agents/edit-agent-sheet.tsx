@@ -346,7 +346,7 @@ export function EditAgentSheet({ agent, onAgentEdited, availability }: EditAgent
       <div className="mt-6 rounded-lg border border-dashed p-3">
         <p className="text-sm font-semibold">Mot de passe de connexion</p>
         <p className="mt-0.5 text-xs text-muted-foreground">
-          En cas d&apos;oubli : l&apos;agent créera un nouveau mot de passe à sa prochaine connexion avec son IDC.
+          Première connexion ou oubli : remettez ce code à l&apos;agent, qui choisira son mot de passe.
         </p>
         <Button
           type="button"

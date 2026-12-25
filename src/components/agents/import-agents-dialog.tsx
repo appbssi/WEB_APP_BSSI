@@ -25,13 +25,14 @@ import { useToast } from '@/hooks/use-toast';
 import type { Agent } from '@/lib/types';
 import { useFirestore, errorEmitter } from '@/firebase';
 import { FirestorePermissionError } from '@/firebase/errors';
-import { collection, doc, getDocs, query, where } from 'firebase/firestore';
+import { collection, doc, getDocs } from 'firebase/firestore';
 import { writeBatch } from '@/lib/firestore-fast';
 import { Loader2 } from 'lucide-react';
 import * as z from 'zod';
 import { logActivity } from '@/lib/activity-logger';
+import { reserveAgentIdcs } from '@/lib/agent-idc';
 
-type AgentImportData = Omit<Agent, 'id' | 'leaveStartDate' | 'leaveEndDate'> & { idc?: string };
+type AgentImportData = Omit<Agent, 'id' | 'leaveStartDate' | 'leaveEndDate'>;
 
 
 const contactSchema = z.string()
@@ -89,7 +90,8 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
         
         // Find indices of columns
         const findColIndex = (names: string[]) => {
-          return headerRow.findIndex(h => names.includes(h));
+          // « Nom complet (fullName) » est accepté comme « Nom complet »
+          return headerRow.findIndex(h => names.includes(h) || names.includes(h.replace(/\s*\(.*\)$/, '')));
         };
 
         const fullNameIdx = findColIndex(['nom complet', 'fullname', 'nom', 'name', 'nom et prénom(s)', 'nom et prenoms']);
@@ -98,7 +100,6 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
         const contactIdx = findColIndex(['contact', 'téléphone', 'telephone', 'phone']);
         const addressIdx = findColIndex(['adresse', 'address', 'localisation']);
         const sectionIdx = findColIndex(['section', 'détachement', 'detachement', 'groupement']);
-        const idcIdx = findColIndex(['idc', 'id_code', 'code idc', 'identifiant']);
 
         const getVal = (row: any[], index: number, defaultValue = '') => {
           if (index !== -1 && index < row.length) {
@@ -121,7 +122,6 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
           let rawContact = '';
           let address = '';
           let rawSection = 'Non assigné';
-          let idc = '';
 
           // Match header name if index found, else use position fallback
           if (fullNameIdx !== -1) {
@@ -160,13 +160,7 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
             rawSection = getVal(row, 5, 'Non assigné');
           }
 
-          if (idcIdx !== -1) {
-            idc = getVal(row, idcIdx).toUpperCase();
-          } else {
-            idc = getVal(row, 6).toUpperCase();
-          }
-
-          if (!fullName && !registrationNumber && !idc) {
+          if (!fullName && !registrationNumber) {
             continue; // Skip empty rows
           }
 
@@ -181,7 +175,6 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
               contact: sanitizedContact,
               address,
               section: rawSection as Agent['section'],
-              idc: idc || undefined
           };
 
           if (rawContact && !contactValidation.success) {
@@ -208,7 +201,7 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
                  toast({
                     variant: 'destructive',
                     title: 'Fichier invalide ou vide',
-                    description: "Aucun agent valide trouvé. Assurez-vous que les colonnes sont correctes: Nom complet, Matricule, Grade, Contact, Section, IDC.",
+                    description: "Aucun agent valide trouvé. Assurez-vous que les colonnes sont correctes: Nom complet, Matricule, Grade, Contact, Adresse, Section.",
                 });
             } else if (rows.length <= 1) {
                  toast({
@@ -237,90 +230,96 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
     if (!firestore || agentsToImport.length === 0) return;
     
     setIsImporting(true);
-    const batch = writeBatch(firestore);
-    const agentsRef = collection(firestore, 'agents');
-    
-    // Fetch all existing agents to check for duplicates by IDC, reg number, OR name
-    const querySnapshot = await getDocs(agentsRef);
-    const existingByReg = new Map<string, string>(); // registrationNumber -> docId
-    const existingByName = new Map<string, string>(); // fullName (lowercase) -> docId
-    const existingByIdc = new Map<string, string>(); // idc -> docId
-    
-    querySnapshot.forEach(docSnap => {
-        const agent = docSnap.data() as Agent;
-        const docId = docSnap.id;
-        const idc = docId.substring(0, 6).toUpperCase();
-        existingByIdc.set(idc, docId);
+    try {
+        const batch = writeBatch(firestore);
+        const agentsRef = collection(firestore, 'agents');
 
-        if (agent.registrationNumber) {
-            existingByReg.set(agent.registrationNumber.trim(), docId);
-        }
-        if (agent.fullName) {
-            existingByName.set(agent.fullName.trim().toLowerCase(), docId);
-        }
-    });
+        // Fiches existantes, retrouvées par matricule puis par nom complet
+        const querySnapshot = await getDocs(agentsRef);
+        const existingByReg = new Map<string, string>(); // registrationNumber -> docId
+        const existingByName = new Map<string, string>(); // fullName (lowercase) -> docId
+        const takenIdcs = new Set<string>(); // IDC et matricules déjà utilisés
 
-    let agentsAdded = 0;
-    let agentsUpdated = 0;
+        querySnapshot.forEach(docSnap => {
+            const agent = docSnap.data() as Agent;
+            const docId = docSnap.id;
+            takenIdcs.add(docId.substring(0, 6).toUpperCase());
 
-    for (const agentData of agentsToImport) {
-        const nameKey = agentData.fullName.trim().toLowerCase();
-        const regKey = agentData.registrationNumber?.trim() || '';
-        const idcKey = agentData.idc?.trim().toUpperCase() || '';
-        
-        let docId = '';
-        if (idcKey && existingByIdc.has(idcKey)) {
-            docId = existingByIdc.get(idcKey)!;
-        } else if (regKey && existingByReg.has(regKey)) {
-            docId = existingByReg.get(regKey)!;
-        } else {
-            docId = existingByName.get(nameKey) || '';
-        }
-
-        const { idc, ...restData } = agentData;
-
-        if (docId) {
-            // Update existing agent
-            const docRef = doc(firestore, 'agents', docId);
-            batch.update(docRef, {
-              fullName: restData.fullName,
-              rank: restData.rank,
-              contact: restData.contact,
-              address: restData.address,
-              section: restData.section,
-            });
-            agentsUpdated++;
-        } else {
-            // Add new agent
-            const newAgentRef = doc(agentsRef);
-            batch.set(newAgentRef, { ...restData, leaveStartDate: null, leaveEndDate: null });
-            agentsAdded++;
-            // Update local maps to prevent adding same agent twice within the same import
-            if (regKey) existingByReg.set(regKey, newAgentRef.id);
-            existingByName.set(nameKey, newAgentRef.id);
-            existingByIdc.set(newAgentRef.id.substring(0, 6).toUpperCase(), newAgentRef.id);
-        }
-    }
-
-    batch.commit().then(() => {
-        toast({
-            title: 'Importation terminée !',
-            description: `${agentsAdded} agent(s) ajouté(s) et ${agentsUpdated} agent(s) mis à jour. Les doublons ont été évités grâce aux clés IDC et Matricules.`,
+            if (agent.registrationNumber) {
+                const reg = String(agent.registrationNumber).trim();
+                if (reg) existingByReg.set(reg, docId);
+                takenIdcs.add(reg.toUpperCase());
+            }
+            if (agent.fullName) {
+                existingByName.set(agent.fullName.trim().toLowerCase(), docId);
+            }
         });
-        const logMessage = `Importation : ${agentsAdded} ajoutés, ${agentsUpdated} mis à jour. Utilisation clé IDC et Matricules.`;
-        logActivity(firestore, logMessage, 'Agent', '/agents');
-    }).catch(async (serverError) => {
-        const permissionError = new FirestorePermissionError({
-            path: 'agents/[batch]',
-            operation: 'write',
-            requestResourceData: {info: "Batch import/update operation"},
+
+        const newAgents: AgentImportData[] = [];
+        const newByReg = new Map<string, AgentImportData>();
+        const newByName = new Map<string, AgentImportData>();
+        const updatedIds = new Set<string>();
+
+        for (const agentData of agentsToImport) {
+            const nameKey = agentData.fullName.trim().toLowerCase();
+            const regKey = agentData.registrationNumber?.trim() || '';
+            const { registrationNumber, ...updatableData } = agentData;
+
+            const docId = existingByReg.get(regKey) || existingByName.get(nameKey);
+            if (docId) {
+                batch.update(doc(firestore, 'agents', docId), updatableData);
+                updatedIds.add(docId);
+                continue;
+            }
+
+            // Agent présent deux fois dans le fichier : une seule fiche, la dernière ligne l'emporte
+            const sameAgent = newByReg.get(regKey) || newByName.get(nameKey);
+            if (sameAgent) {
+                Object.assign(sameAgent, updatableData);
+                continue;
+            }
+
+            const newAgent = { ...agentData };
+            newAgents.push(newAgent);
+            newByName.set(nameKey, newAgent);
+            if (regKey) {
+                newByReg.set(regKey, newAgent);
+                takenIdcs.add(regKey.toUpperCase());
+            }
+        }
+
+        const idcs = await reserveAgentIdcs(firestore, newAgents.length, takenIdcs);
+        newAgents.forEach((agent, i) => {
+            batch.set(doc(agentsRef, idcs[i]), { ...agent, leaveStartDate: null, leaveEndDate: null });
         });
-        errorEmitter.emit('permission-error', permissionError);
-    }).finally(() => {
-        setIsImporting(false);
+
+        await batch.commit();
+
+        const idcRange = idcs.length > 1 ? ` IDC attribués : ${idcs[0]} à ${idcs[idcs.length - 1]}.`
+            : idcs.length === 1 ? ` IDC attribué : ${idcs[0]}.` : '';
+        const summary = `${newAgents.length} agent(s) ajouté(s) et ${updatedIds.size} agent(s) mis à jour.${idcRange}`;
+        toast({ title: 'Importation terminée !', description: summary });
+        logActivity(firestore, `Importation : ${summary}`, 'Agent', '/agents');
         setAgentsToImport([]);
         setIsOpen(false);
-    });
+    } catch (error) {
+        if ((error as { code?: string })?.code === 'permission-denied') {
+            errorEmitter.emit('permission-error', new FirestorePermissionError({
+                path: 'agents/[batch]',
+                operation: 'write',
+                requestResourceData: {info: "Batch import/update operation"},
+            }));
+        } else {
+            console.error(error);
+            toast({
+                variant: 'destructive',
+                title: 'Importation impossible',
+                description: "Aucun agent n'a été importé. Vérifiez votre connexion et réessayez.",
+            });
+        }
+    } finally {
+        setIsImporting(false);
+    }
   };
 
   return (
@@ -335,9 +334,9 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
         <DialogHeader>
           <DialogTitle>Importer et Mettre à jour des Agents</DialogTitle>
           <DialogDescription>
-            Sélectionnez un fichier .xlsx. Les agents sont identifiés de manière prioritaire par leur code unique IDC (6 caractères), puis par leur matricule ou leur nom complet pour mettre à jour les données existantes ou créer de nouveaux fiches sans doublons.
+            Sélectionnez un fichier .xlsx. L'IDC de chaque nouvel agent est attribué automatiquement par le système. Un agent déjà enregistré, reconnu par son matricule ou son nom complet, est mis à jour et garde son IDC.
             <br />
-            <span className="font-semibold text-white">Colonnes supportées :</span> IDC, Nom complet (fullName), Matricule (registrationNumber), Grade (rank), Contact (contact), Adresse (address), Section (section/Détachement).
+            <span className="font-semibold text-foreground">Colonnes à renseigner :</span> Nom complet (fullName), Matricule (registrationNumber), Grade (rank), Contact (contact), Adresse (address), Section (section/Détachement).
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-4">
@@ -348,7 +347,6 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
                     <Table>
                         <TableHeader>
                             <TableRow>
-                                <TableHead className="w-[100px]">IDC</TableHead>
                                 <TableHead>Nom et Prénom(s)</TableHead>
                                 <TableHead>Matricule</TableHead>
                                 <TableHead>Grade</TableHead>
@@ -360,15 +358,6 @@ export function ImportAgentsDialog({ children, open, onOpenChange }: ImportAgent
                         <TableBody>
                             {agentsToImport.map((agent, index) => (
                                 <TableRow key={index}>
-                                    <TableCell>
-                                      {agent.idc ? (
-                                        <code className="text-xs font-mono bg-muted px-1.5 py-0.5 rounded text-muted-foreground font-semibold">
-                                          {agent.idc}
-                                        </code>
-                                      ) : (
-                                        <span className="text-xs text-muted-foreground font-mono">-</span>
-                                      )}
-                                    </TableCell>
                                     <TableCell className="font-medium">{agent.fullName}</TableCell>
                                     <TableCell>{agent.registrationNumber || <span className="text-xs text-muted-foreground italic">N/A</span>}</TableCell>
                                     <TableCell>{agent.rank}</TableCell>

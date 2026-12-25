@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "feat/journal-connexions": false,
+      "feat/mot-de-passe-admins": false,
+      "feat/premiere-connexion-agents": false
+    }
+  }
+}

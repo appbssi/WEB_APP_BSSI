@@ -61,9 +61,10 @@ export function EditAgentSheet({ agent, onAgentEdited, availability }: EditAgent
   const fileInputRef = useRef<HTMLInputElement>(null);
   const auth = useAuth();
   const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [loginCode, setLoginCode] = useState<string | null>(null);
 
   const handleResetPassword = async () => {
-    if (!window.confirm(`Réinitialiser le mot de passe de ${agent.fullName} ? Il devra en créer un nouveau à sa prochaine connexion.`)) {
+    if (!window.confirm(`Créer un code de connexion pour ${agent.fullName} ? Son mot de passe actuel, s'il en a un, ne fonctionnera plus.`)) {
       return;
     }
     setIsResettingPassword(true);
@@ -74,11 +75,12 @@ export function EditAgentSheet({ agent, onAgentEdited, availability }: EditAgent
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken ?? ''}` },
         body: JSON.stringify({ agentId: agent.id }),
       });
-      const payload = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) throw new Error(payload.error || 'Réinitialisation impossible.');
+      const payload = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      if (!res.ok || !payload.code) throw new Error(payload.error || 'Réinitialisation impossible.');
+      setLoginCode(payload.code);
       toast({
-        title: 'Mot de passe réinitialisé',
-        description: `${agent.fullName} créera un nouveau mot de passe à sa prochaine connexion.`,
+        title: 'Code créé',
+        description: `Remettez-le à ${agent.fullName}, qui choisira son mot de passe à la connexion.`,
       });
     } catch (err) {
       toast({
@@ -344,7 +346,7 @@ export function EditAgentSheet({ agent, onAgentEdited, availability }: EditAgent
       <div className="mt-6 rounded-lg border border-dashed p-3">
         <p className="text-sm font-semibold">Mot de passe de connexion</p>
         <p className="mt-0.5 text-xs text-muted-foreground">
-          En cas d&apos;oubli : l&apos;agent créera un nouveau mot de passe à sa prochaine connexion avec son IDC.
+          Première connexion ou oubli : remettez ce code à l&apos;agent, qui choisira son mot de passe.
         </p>
         <Button
           type="button"
@@ -355,8 +357,16 @@ export function EditAgentSheet({ agent, onAgentEdited, availability }: EditAgent
           onClick={handleResetPassword}
         >
           {isResettingPassword ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-          Réinitialiser le mot de passe
+          Créer un code de connexion
         </Button>
+        {loginCode && (
+          <div role="status" className="mt-2 rounded-lg border bg-muted/50 p-3 text-center">
+            <p className="font-mono text-lg font-bold tracking-[0.3em]">{loginCode}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              À remettre à l&apos;agent en personne ou sur son contact enregistré. Valable 2 heures, une seule fois.
+            </p>
+          </div>
+        )}
       </div>
     </>
   );

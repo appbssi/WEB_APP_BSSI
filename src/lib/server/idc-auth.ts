@@ -126,26 +126,7 @@ export async function getAgentPasswordHash(agentId: string): Promise<string | nu
   return typeof hash === 'string' && hash ? hash : null;
 }
 
-/**
- * Enregistre le premier mot de passe de l'agent.
- * Renvoie false si un mot de passe existe déjà (création concurrente ou rejouée).
- */
-export async function createAgentPassword(agentId: string, passwordHash: string): Promise<boolean> {
-  try {
-    await credentialRef(agentId).create({
-      passwordHash,
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    return true;
-  } catch (err) {
-    // ALREADY_EXISTS (code gRPC 6)
-    if ((err as { code?: number }).code === 6) return false;
-    throw err;
-  }
-}
-
-/** Supprime le mot de passe : l'agent en créera un nouveau à sa prochaine connexion. */
+/** Supprime le mot de passe : l'agent en choisira un nouveau avec un code d'administrateur. */
 export async function resetAgentPassword(agentId: string): Promise<void> {
   await credentialRef(agentId).delete();
 }
